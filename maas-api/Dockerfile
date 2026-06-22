@@ -3,7 +3,7 @@ ARG GOLANG_VERSION=1.27
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
 
-FROM --platform=$BUILDPLATFORM registry.access.redhat.com/ubi9/go-toolset:$GOLANG_VERSION AS builder
+FROM --platform=$TARGETPLATFORM registry.access.redhat.com/ubi9/go-toolset:$GOLANG_VERSION AS builder
 ARG CGO_ENABLED=1
 ARG TARGETOS
 ARG TARGETARCH
@@ -15,7 +15,7 @@ COPY . .
 
 USER root
 
-RUN CGO_ENABLED=${CGO_ENABLED} GOEXPERIMENT=strictfipsruntime GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -a -trimpath -ldflags="-s -w" -o maas-api ./cmd/
+RUN CGO_ENABLED=${CGO_ENABLED} GOEXPERIMENT=strictfipsruntime GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} GOMAXPROCS=2 go build -trimpath -ldflags="-s -w" -p 2 -o maas-api ./cmd/
 
 FROM --platform=$TARGETPLATFORM registry.access.redhat.com/ubi9/ubi-minimal:latest
 
