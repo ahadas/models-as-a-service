@@ -162,7 +162,7 @@ type usageLogsIdentityCapture struct {
 
 // PatchUsageLogsUserID injects user_id capture into an EnvoyFilter loaded from the
 // base manifest (which omits user_id by default). It:
-//  1. Prepends the X-MaaS-Username → user_id rule to every header_to_metadata
+//  1. Prepends the X-MaaS-Username -> user_id rule to every header_to_metadata
 //     HTTP_FILTER configPatch (both the wasm and wasmplugin variants).
 //  2. Prepends a user_id attribute to the NETWORK_FILTER OTel access log
 //     attributes list.

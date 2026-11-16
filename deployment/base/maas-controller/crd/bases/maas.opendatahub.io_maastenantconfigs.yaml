@@ -331,12 +331,33 @@ spec:
                     description: TenantLogsConfig defines optional usage-log identity
                       dimensions.
                     properties:
+                      captureCompletion:
+                        default: false
+                        description: |-
+                          CaptureCompletion includes the model output text as request_completion on
+                          usage logs. The value comes from choices[0].text on /v1/completions and
+                          choices[0].message.content on /v1/chat/completions responses, for both
+                          streaming and non-streaming requests. Outputs larger than 8 KiB are
+                          truncated. Defaults to false. Enabling this exports user content to the
+                          log store; ensure GDPR / privacy compliance before use.
+                        type: boolean
                       captureOrganization:
                         default: true
                         description: |-
                           CaptureOrganization includes the subscription organization ID as
                           organization_id on usage logs. Defaults to true. Independent of
                           metrics.captureOrganization.
+                        type: boolean
+                      capturePrompt:
+                        default: false
+                        description: |-
+                          CapturePrompt includes the request prompt text as request_prompt on
+                          usage logs. The value comes from the top-level "prompt" field on
+                          /v1/completions requests, or every message's "content" value (joined
+                          with newlines, in array order) on /v1/chat/completions requests.
+                          Non-string prompts are not captured, and prompts larger than 8 KiB are
+                          truncated. Defaults to false. Enabling this exports user content to the
+                          log store; ensure GDPR / privacy compliance before use.
                         type: boolean
                       captureUser:
                         default: false
@@ -345,6 +366,18 @@ spec:
                           Defaults to false. Enabling this may have GDPR / privacy implications —
                           ensure compliance before use. Independent of metrics.captureUser.
                         type: boolean
+                      sampleRate:
+                        default: 100
+                        description: |-
+                          SampleRate is the percentage (0-100) of requests for which
+                          CapturePrompt/CaptureCompletion are applied. Defaults to 100 (no
+                          sampling). Does not affect any other usage-log field — tokens, model,
+                          and identity attributes are always recorded for every request,
+                          regardless of SampleRate.
+                        format: int32
+                        maximum: 100
+                        minimum: 0
+                        type: integer
                     type: object
                   metrics:
                     description: TenantMetricsConfig defines optional metric dimensions.

@@ -243,6 +243,9 @@ After creating the database Secret and Gateways, create or update your DataScien
     | `spec.telemetry.metrics.captureModelUsage` | Include model labels on usage metrics (default `true`). |
     | `spec.telemetry.logs.captureUser` | Include `user_id` on usage logs (default `false`; privacy-sensitive). Independent of `metrics.captureUser`. |
     | `spec.telemetry.logs.captureOrganization` | Include `organization_id` on usage logs (default `true`). Independent of `metrics.captureOrganization`. |
+    | `spec.telemetry.logs.capturePrompt` | Include the request prompt text as `request_prompt` on usage logs (default `false`; exports user content, privacy-sensitive). Captures the top-level `prompt` field on `/v1/completions` requests, or every message's `content` value on `/v1/chat/completions` requests; non-string prompts and prompts longer than 8 KiB are not captured. |
+    | `spec.telemetry.logs.captureCompletion` | Include the model output text as `request_completion` on usage logs (default `false`; exports user content, privacy-sensitive). Captures `choices[0].text` on `/v1/completions` and `choices[0].message.content` on `/v1/chat/completions` for streaming and non-streaming requests; outputs longer than 8 KiB are truncated. |
+    | `spec.telemetry.logs.sampleRate` | Percentage (0-100, default `100`) of requests that actually have `capturePrompt`/`captureCompletion` applied. Does not affect any other usage-log field — tokens, model, and identity attributes are always recorded for every request. |
 
     Example (patch common values):
 

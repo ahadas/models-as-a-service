@@ -162,13 +162,38 @@ On a cluster with a local LokiStack, the Secret alone does not make the maas-api
     Tenant attribution (`tenant_name` and `service.namespace`) is always included from controller-resolved values. Cluster attribution is owned by the telemetry collector.
     Organization ID (`organization_id`) is included by default when the field is set on the `MaaSSubscription`. Set `MaasTenantConfig.spec.telemetry.logs.captureOrganization` to `false` to omit it. Independent of `metrics.captureOrganization`.
     Cost center is included when that field is set on the `MaaSSubscription`.
-    Review GDPR/privacy requirements, retention, and dashboard access before enabling either setting.
+    Prompt text (`request_prompt`) is included only when `MaasTenantConfig.spec.telemetry.logs.capturePrompt` is `true` (and the request is sampled in — see below). It is captured from the top-level `prompt` field on `/v1/completions` requests, or from every message's `content` value (joined with newlines) on `/v1/chat/completions` requests. Non-string prompts and prompts longer than 8 KiB are not captured. Enabling it exports user content to the log store.
+    Model output text (`request_completion`) is included only when `MaasTenantConfig.spec.telemetry.logs.captureCompletion` is `true` (and the request is sampled in — see below). It is captured from `choices[0].text` on `/v1/completions` and `choices[0].message.content` on `/v1/chat/completions` for streaming and non-streaming requests; outputs longer than 8 KiB are truncated. Enabling it exports user content to the log store.
+    Review GDPR/privacy requirements, retention, and dashboard access before enabling request prompt or model output capture.
+
+    **Sampling.** `MaasTenantConfig.spec.telemetry.logs.sampleRate` (0-100, default `100`, meaning no sampling) controls what percentage of requests actually have `capturePrompt`/`captureCompletion` applied — it never affects tokens, model, identity, or other usage-log fields, which are always recorded for every request.
 
 To include user identity (`user_id`) in those logs:
 
 ```bash
 kubectl patch maastenantconfig default-tenant -n models-as-a-service --type=merge \
   -p '{"spec":{"telemetry":{"logs":{"captureUser":true}}}}'
+```
+
+To include request prompt text (`request_prompt`) in those logs:
+
+```bash
+kubectl patch maastenantconfig default-tenant -n models-as-a-service --type=merge \
+  -p '{"spec":{"telemetry":{"logs":{"capturePrompt":true}}}}'
+```
+
+To include model output text (`request_completion`) in those logs:
+
+```bash
+kubectl patch maastenantconfig default-tenant -n models-as-a-service --type=merge \
+  -p '{"spec":{"telemetry":{"logs":{"captureCompletion":true}}}}'
+```
+
+To capture only a 10% sample of requests, instead of every request:
+
+```bash
+kubectl patch maastenantconfig default-tenant -n models-as-a-service --type=merge \
+  -p '{"spec":{"telemetry":{"logs":{"capturePrompt":true,"captureCompletion":true,"sampleRate":10}}}}'
 ```
 
 To omit organization ID (`organization_id`) from those logs:

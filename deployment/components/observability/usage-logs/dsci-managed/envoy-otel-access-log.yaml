@@ -2,6 +2,12 @@
 #
 # Emits structured usage logs for inference requests via OTel Access Log Service.
 #
+# Request ID: request_id is always captured from the x-request-id request
+#            header, which Envoy's HTTP connection manager generates for
+#            every request before any HTTP filter runs (generate_request_id,
+#            on by default). It is not echoed back to the client. Used for
+#            internal correlation only (e.g. with Envoy's own operational
+#            access logs), independent of any logs.* capture toggle.
 # Identity:  subscription, groups, key_name, and cost_center from
 #            X-MaaS-Subscription / X-MaaS-Group / X-MaaS-KeyName /
 #            X-MaaS-Cost-Center (still present on Limitador 429 local
@@ -9,10 +15,21 @@
 #            payload-processing ext_proc strips the headers.
 #            user_id (X-MaaS-Username) is NOT captured by default; it is
 #            injected at runtime by the tenant reconciler when
-#            MaasTenantConfig.spec.telemetry.logs.captureUser is true.
-#            organization_id (X-MaaS-Organization-Id) is injected at
-#            runtime by default; omitted when logs.captureOrganization
-#            is false.
+#            logs.captureUser is true. organization_id
+#            (X-MaaS-Organization-Id) is injected at runtime by default;
+#            omitted when logs.captureOrganization is false.
+# Capture policy: whether request_prompt/request_completion are captured
+#            for a given request is decided per-request by the companion
+#            Lua filter's POLICY table (below), compiled by the tenant
+#            reconciler from the tenant-wide logs.capturePrompt/
+#            captureCompletion/sampleRate settings. request_prompt and
+#            request_completion are always present as log attributes
+#            (like request_id), but are only populated by the Lua filter
+#            when capture is enabled and the request is sampled in.
+#            sampleRate (0-100, default 100) controls what percentage of
+#            otherwise-eligible requests actually have content captured; it
+#            never affects tokens, model, or identity attributes, which are
+#            always recorded.
 # Model:     Composite filter wraps json_to_metadata, executing only on
 #            inference paths (suffix match: /v1/chat/completions,
 #            /v1/completions, /v1/embeddings, /v1/rerank).
@@ -21,6 +38,19 @@
 # Tokens:    json_to_metadata extracts usage.{total,prompt,completion}_tokens
 #            and usage.prompt_tokens_details.cached_tokens (OpenAI-compatible
 #            prefix-caching stat) from response body (application/json only).
+# Output:    The companion Lua filter extracts the generated text from
+#            choices[0].text (/v1/completions) or
+#            choices[0].message.content (/v1/chat/completions), reassembling
+#            streamed SSE deltas, into request_completion metadata, but only
+#            writes it when the per-request capture policy (see "Capture
+#            policy" above) resolved completion=true and the request was
+#            sampled in. The request prompt is extracted the same way, from
+#            the request body in envoy_on_request, subject to the same
+#            policy: the top-level "prompt" string field on /v1/completions
+#            requests, or every message's "content" value (joined with "\n",
+#            in array order) on /v1/chat/completions requests. Non-string
+#            prompts are not captured. Both prompt and completion are capped
+#            at 8 KiB.
 # Scope:     Composite filter path match + CEL access log filter both restrict
 #            to inference endpoints only.
 # Targeting: Gateway API targetRefs.
@@ -373,10 +403,13 @@ spec:
                               on_present:
                                 key: model
 
-  # ── Lua SSE token extraction (companion to json_to_metadata) ─────────
+  # ── Lua response extraction (companion to json_to_metadata) ──────────
   #
-  # json_to_metadata handles application/json responses (non-streaming).
-  # This Lua filter handles text/event-stream responses (streaming SSE).
+  # json_to_metadata handles application/json responses (non-streaming)
+  # and cannot traverse arrays, so it extracts tokens and the model but
+  # not the generated text. This Lua filter handles both response types:
+  #   - text/event-stream: token usage and streamed output deltas
+  #   - application/json:  output text (choices[0] is an array)
   #
   # Requires the model server to include usage in streaming responses:
   # either the client sends stream_options.include_usage=true, or the
@@ -392,12 +425,20 @@ spec:
   # endpoints. Needed because envoy_on_response cannot read request
   # headers — the flag passes path info via dynamic metadata.
   #
-  # bodyChunks() iterates SSE chunks as they arrive — zero buffering,
-  # the client receives events in real-time. Token usage appears only
-  # in the final SSE event; last-seen values win across all chunks.
+  # bodyChunks() iterates chunks as they arrive — zero buffering, the
+  # client receives data in real-time. Token usage appears only in the
+  # final SSE event; last-seen values win across all chunks. Output text
+  # is read from choices[0].text (/v1/completions) or
+  # choices[0].message.content (/v1/chat/completions), capped at 8 KiB.
+  # A delta split across chunks is carried over (up to 1 KiB) so the
+  # next chunk can complete it. Non-streaming JSON bodies are buffered
+  # up to 256 KiB for the same extraction (json_to_metadata already
+  # buffers them; its selectors cannot traverse the choices[] array).
+  # The value is exported only when the tenant reconciler appends the
+  # request_completion attribute (logs.captureCompletion).
   #
   # pcall wraps the bodyChunks() loop: if any chunk is malformed, the
-  # error is caught and tokens fall back to "0" (never crashes the filter).
+  # error is caught and values fall back to "0" (never crashes the filter).
   # NO break inside the loop — Envoy requires bodyChunks() to drain fully.
   - applyTo: HTTP_FILTER
     match:
@@ -417,40 +458,198 @@ spec:
           default_source_code:
             inline_string: |
               local MD_NS = "envoy.filters.http.json_to_metadata"
+              local MAX_OUTPUT_BYTES = 8192       -- per-metadata-value cap
+              local MAX_JSON_BODY_BYTES = 262144  -- non-streaming scan cap
+              local MAX_PENDING_BYTES = 1024      -- carry-over for split values
+
+              -- Compiled prompt/completion/sampling policy. Replaced in place
+              -- by the tenant reconciler (PatchUsageLogsCapturePolicy) with a
+              -- literal table built from the tenant-wide logs.capturePrompt/
+              -- captureCompletion/sampleRate settings, e.g.:
+              --   { prompt=false, completion=false, sample_rate=100 }
+              local POLICY = nil -- MAAS_CAPTURE_POLICY_PLACEHOLDER
+
+              -- Deterministic [0,100) bucket for id, used for sampling so a
+              -- single request's prompt/completion decision is consistent
+              -- across the request and response phases. Not cryptographic;
+              -- only needs a stable, roughly-uniform distribution.
+              local function sample_bucket(id)
+                if not id or id == "" then return 0 end
+                local hash = 5381
+                for i = 1, #id do
+                  hash = (hash * 33 + id:byte(i)) % 1000000007
+                end
+                return hash % 100
+              end
+
+              local ESCAPES = { n = "\n", r = "\r", t = "\t", b = "\b", f = "\f" }
+
+              -- Decode JSON string escapes. \uXXXX is decoded only when it
+              -- maps to ASCII; other code points are kept verbatim.
+              local function json_unescape(s)
+                if not s:find("\\", 1, true) then return s end
+                local out, i = {}, 1
+                while i <= #s do
+                  local bs = s:find("\\", i, true)
+                  if not bs then
+                    out[#out + 1] = s:sub(i)
+                    break
+                  end
+                  out[#out + 1] = s:sub(i, bs - 1)
+                  local c = s:sub(bs + 1, bs + 1)
+                  if c == "u" then
+                    local hex = s:sub(bs + 2, bs + 5)
+                    local code = #hex == 4 and tonumber(hex, 16)
+                    if code and code < 128 then
+                      out[#out + 1] = string.char(code)
+                    else
+                      out[#out + 1] = s:sub(bs, bs + 5)
+                    end
+                    i = bs + 6
+                  else
+                    out[#out + 1] = ESCAPES[c] or c
+                    i = bs + 2
+                  end
+                end
+                return table.concat(out)
+              end
+
+              -- Read the JSON string whose opening quote is at position i.
+              -- Returns the value and the position past the closing quote,
+              -- or nil when the string is unterminated.
+              local function read_json_string(s, i)
+                local j = i + 1
+                while true do
+                  local c = s:sub(j, j)
+                  if c == "" then return nil end
+                  if c == "\\" then
+                    j = j + 2
+                  elseif c == '"' then
+                    return json_unescape(s:sub(i + 1, j - 1)), j + 1
+                  else
+                    j = j + 1
+                  end
+                end
+              end
+
+              -- Append the values of "content" and "text" found in s to
+              -- parts, up to remaining bytes. Returns the number of bytes
+              -- appended and the position of an unterminated value (when a
+              -- value is split across chunks). Lua patterns have no
+              -- alternation, so both keys are scanned and the earliest wins.
+              local function collect_values(s, parts, remaining)
+                local added, pos, incomplete = 0, 1, nil
+                while added < remaining do
+                  local p, q
+                  for _, key in ipairs({ "content", "text" }) do
+                    local kp, kq = s:find('"' .. key .. '"%s*:%s*"', pos)
+                    if kp and (not p or kp < p) then
+                      p, q = kp, kq
+                    end
+                  end
+                  if not p then break end
+                  local value, next_pos = read_json_string(s, q)
+                  if not value then
+                    incomplete = p
+                    break
+                  end
+                  local room = remaining - added
+                  if #value > room then value = value:sub(1, room) end
+                  parts[#parts + 1] = value
+                  added = added + #value
+                  pos = next_pos
+                end
+                return added, incomplete
+              end
+
+              -- First string value of key in a complete JSON document.
+              local function first_string(s, key)
+                local _, q = s:find('"' .. key .. '"%s*:%s*"')
+                if not q then return nil end
+                return (read_json_string(s, q))
+              end
+
+              -- Partial key or value at the end of a chunk, so the next
+              -- chunk can complete it. Anything longer is dropped.
+              local function split_tail(s)
+                local p = s:find('"[%w_]*$')
+                if p and #s - p < MAX_PENDING_BYTES then return s:sub(p) end
+                return ""
+              end
 
               -- Request: mark inference endpoints so the response handler
               -- knows which responses to process (path is not available
-              -- in envoy_on_response).
+              -- in envoy_on_response), resolve the per-request sampling
+              -- decision, and extract the prompt when the policy says to
+              -- capture it. The top-level "prompt" string (/v1/completions)
+              -- is tried first; when absent, every message's "content"
+              -- value (/v1/chat/completions "messages" array) is collected
+              -- instead, reusing the same scan collect_values() does for
+              -- streamed completion text.
               function envoy_on_request(request_handle)
                 local path = request_handle:headers():get(":path")
-                if path
+                local is_completions = path
                    and (string.find(path, "/v1/chat/completions", 1, true)
                      or string.find(path, "/v1/completions", 1, true)
                      or string.find(path, "/v1/embeddings", 1, true)
                      or string.find(path, "/v1/rerank", 1, true))
-                then
-                  request_handle:streamInfo():dynamicMetadata():set(
-                    MD_NS, "is_completions", "true")
+                if not is_completions then return end
+
+                local md = request_handle:streamInfo():dynamicMetadata()
+                md:set(MD_NS, "is_completions", "true")
+
+                local headers = request_handle:headers()
+                local sampled_in = sample_bucket(headers:get("x-request-id")) < POLICY.sample_rate
+                local do_prompt = POLICY.prompt and sampled_in
+                local do_completion = POLICY.completion and sampled_in
+
+                md:set(MD_NS, "do_capture_completion", tostring(do_completion))
+
+                if do_prompt then
+                  local ok, body = pcall(function() return request_handle:body() end)
+                  if ok and body then
+                    local raw = body:getBytes(0, math.min(body:length(), MAX_JSON_BODY_BYTES))
+                    local out = first_string(raw, "prompt")
+                    if not out then
+                      local parts = {}
+                      collect_values(raw, parts, MAX_OUTPUT_BYTES)
+                      if #parts > 0 then out = table.concat(parts, "\n") end
+                    end
+                    if out then
+                      if #out > MAX_OUTPUT_BYTES then out = out:sub(1, MAX_OUTPUT_BYTES) end
+                      -- request_handle:body() suspends this coroutine until the full
+                      -- body arrives; the "md" handle captured above the yield is
+                      -- invalid afterward ("object used outside of proper scope"), so
+                      -- fetch a fresh one here, same as envoy_on_response does post-yield.
+                      request_handle:streamInfo():dynamicMetadata():set(MD_NS, "request_prompt", out)
+                    end
+                  end
                 end
               end
 
-              -- Response: extract token usage from SSE streaming responses.
-              -- Non-inference and non-SSE responses return immediately.
+              -- Response: extract token usage and generated text.
+              -- SSE bodies are scanned chunk by chunk as they stream; JSON
+              -- bodies are buffered up to MAX_JSON_BODY_BYTES because
+              -- json_to_metadata cannot traverse the choices[] array.
+              -- Non-inference and non-JSON/non-SSE responses return early.
               function envoy_on_response(response_handle)
-                -- Skip non-inference requests
                 local meta = response_handle:streamInfo():dynamicMetadata():get(MD_NS)
                 if not (meta and meta["is_completions"] == "true") then return end
+                local do_completion = meta["do_capture_completion"] == "true"
 
-                -- Skip non-streaming responses (json_to_metadata handles those)
                 local ct = response_handle:headers():get("content-type") or ""
-                if not string.find(ct, "text/event-stream", 1, true) then return end
+                local streaming = string.find(ct, "text/event-stream", 1, true) ~= nil
+                local is_json = string.find(ct, "application/json", 1, true) ~= nil
+                if not streaming and not is_json then return end
 
-                -- Iterate SSE chunks; pcall catches malformed data
-                local ok, total, prompt, completion, cached, model = pcall(function()
+                -- Iterate chunks; pcall catches malformed data
+                local ok, total, prompt, completion, cached, model, output = pcall(function()
                   local t, p, c, ca, m = "0", "0", "0", "0", nil
+                  local parts, captured, raw, pending = {}, 0, nil, ""
 
                   for chunk in response_handle:bodyChunks() do
-                    local data = chunk:getBytes(0, chunk:length())
+                    local data = pending .. chunk:getBytes(0, chunk:length())
+                    pending = ""
 
                     local tt = string.match(data, '"total_tokens"%s*:%s*(%d+)')
                     if tt then
@@ -462,18 +661,49 @@ spec:
 
                     local mm = string.match(data, '"model"%s*:%s*"([^"]+)"')
                     if mm then m = mm end
+
+                    if streaming then
+                      if captured < MAX_OUTPUT_BYTES then
+                        local added, incomplete = collect_values(
+                          data, parts, MAX_OUTPUT_BYTES - captured)
+                        captured = captured + added
+                        if incomplete then
+                          pending = data:sub(incomplete)
+                          if #pending > MAX_PENDING_BYTES then pending = "" end
+                        else
+                          pending = split_tail(data)
+                        end
+                      end
+                    elseif not raw then
+                      raw = data:sub(1, MAX_JSON_BODY_BYTES)
+                    elseif #raw < MAX_JSON_BODY_BYTES then
+                      raw = raw .. data:sub(1, MAX_JSON_BODY_BYTES - #raw)
+                    end
                   end
 
-                  return t, p, c, ca, m
+                  local out
+                  if streaming then
+                    if #parts > 0 then out = table.concat(parts) end
+                  elseif raw then
+                    out = first_string(raw, "content") or first_string(raw, "text")
+                    if out and #out > MAX_OUTPUT_BYTES then
+                      out = out:sub(1, MAX_OUTPUT_BYTES)
+                    end
+                  end
+
+                  return t, p, c, ca, m, out
                 end)
 
                 -- Write to same metadata namespace as json_to_metadata
                 local md = response_handle:streamInfo():dynamicMetadata()
                 md:set(MD_NS, "tokens_total",      ok and total      or "0")
-                md:set(MD_NS, "tokens_prompt",      ok and prompt     or "0")
-                md:set(MD_NS, "tokens_completion",  ok and completion or "0")
-                md:set(MD_NS, "tokens_cached",      ok and cached     or "0")
+                md:set(MD_NS, "tokens_prompt",     ok and prompt     or "0")
+                md:set(MD_NS, "tokens_completion", ok and completion or "0")
+                md:set(MD_NS, "tokens_cached",     ok and cached     or "0")
                 if ok and model then md:set(MD_NS, "model", model) end
+                if ok and output and output ~= "" and do_completion then
+                  md:set(MD_NS, "request_completion", output)
+                end
               end
 
   # ── OTel Access Log Service ───────────────────────────────────────────
@@ -515,6 +745,27 @@ spec:
                 string_value: "%RESPONSE_CODE% %REQ(:PATH)%"
               attributes:
                 values:
+                # ── Request ──
+                # x-request-id is generated by Envoy's HTTP connection manager
+                # (generate_request_id, on by default) before any HTTP filter
+                # runs, so it is always present here. It is not echoed back to
+                # the client (always_set_request_id_in_response is unset), so
+                # it is for internal correlation only (e.g. with Envoy's own
+                # operational access logs), not for callers to self-report.
+                - key: request_id
+                  value:
+                    string_value: "%REQ(X-REQUEST-ID)%"
+                # request_prompt/request_completion are always present as
+                # attributes, like request_id, but only populated by the Lua
+                # filter when the per-request capture policy (see "Capture
+                # policy" above) says to capture them for that request.
+                # %DYNAMIC_METADATA(...)% renders as "-" when unset.
+                - key: request_prompt
+                  value:
+                    string_value: "%DYNAMIC_METADATA(envoy.filters.http.json_to_metadata:request_prompt)%"
+                - key: request_completion
+                  value:
+                    string_value: "%DYNAMIC_METADATA(envoy.filters.http.json_to_metadata:request_completion)%"
                 # ── Response ──
                 - key: response_code
                   value:

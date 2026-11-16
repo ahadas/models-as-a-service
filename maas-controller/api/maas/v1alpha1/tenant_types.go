@@ -222,6 +222,38 @@ type TenantLogsConfig struct {
 	// +kubebuilder:default=true
 	// +kubebuilder:validation:Optional
 	CaptureOrganization *bool `json:"captureOrganization,omitempty"`
+
+	// CapturePrompt includes the request prompt text as request_prompt on
+	// usage logs. The value comes from the top-level "prompt" field on
+	// /v1/completions requests, or every message's "content" value (joined
+	// with newlines, in array order) on /v1/chat/completions requests.
+	// Non-string prompts are not captured, and prompts larger than 8 KiB are
+	// truncated. Defaults to false. Enabling this exports user content to the
+	// log store; ensure GDPR / privacy compliance before use.
+	// +kubebuilder:default=false
+	// +kubebuilder:validation:Optional
+	CapturePrompt *bool `json:"capturePrompt,omitempty"`
+
+	// CaptureCompletion includes the model output text as request_completion on
+	// usage logs. The value comes from choices[0].text on /v1/completions and
+	// choices[0].message.content on /v1/chat/completions responses, for both
+	// streaming and non-streaming requests. Outputs larger than 8 KiB are
+	// truncated. Defaults to false. Enabling this exports user content to the
+	// log store; ensure GDPR / privacy compliance before use.
+	// +kubebuilder:default=false
+	// +kubebuilder:validation:Optional
+	CaptureCompletion *bool `json:"captureCompletion,omitempty"`
+
+	// SampleRate is the percentage (0-100) of requests for which
+	// CapturePrompt/CaptureCompletion are applied. Defaults to 100 (no
+	// sampling). Does not affect any other usage-log field — tokens, model,
+	// and identity attributes are always recorded for every request,
+	// regardless of SampleRate.
+	// +kubebuilder:default=100
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	SampleRate *int32 `json:"sampleRate,omitempty"`
 }
 
 // TenantAPIKeysConfig defines configuration options for API key management.

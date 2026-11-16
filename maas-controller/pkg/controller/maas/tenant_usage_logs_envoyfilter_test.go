@@ -514,6 +514,11 @@ func TestTenantEnsureUsageLogsEnvoyFilter(t *testing.T) {
 		namespace, err := usageLogsServiceNamespace(ef)
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(namespace).To(Equal(usageLogsTestDefaultTenant))
+
+		requestID, err := usageLogsAttribute(ef, "request_id")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(requestID).To(Equal("%REQ(X-REQUEST-ID)%"),
+			"request_id attribute should always be present, independent of any logs.* toggle")
 	})
 
 	t.Run("enabled creates per-tenant filter for named tenant", func(t *testing.T) {
@@ -1003,4 +1008,111 @@ func TestTenantReconcile_ConfigChangeEnqueuesAllMaasTenantConfigs(t *testing.T) 
 		reconcile.Request{NamespacedName: types.NamespacedName{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: usageLogsTestDefaultTenant}},
 		reconcile.Request{NamespacedName: types.NamespacedName{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: "ai-tenant-beta"}},
 	))
+}
+
+// usageLogsLuaInlineSource returns the companion Lua filter's
+// default_source_code.inline_string from the applied EnvoyFilter, and
+// whether it was found at all.
+func usageLogsLuaInlineSource(ef *unstructured.Unstructured) (string, bool) {
+	patches, _, _ := unstructured.NestedSlice(ef.Object, "spec", "configPatches")
+	for _, p := range patches {
+		patch, ok := p.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _, _ := unstructured.NestedString(patch, "patch", "value", "name")
+		if name != "envoy.filters.http.lua.sse_tokens" {
+			continue
+		}
+		src, found, _ := unstructured.NestedString(patch, "patch", "value", "typed_config", "default_source_code", "inline_string")
+		return src, found
+	}
+	return "", false
+}
+
+// TestTenantEnsureUsageLogsEnvoyFilter_CapturePolicy covers prompt/completion/
+// sampling capture. Unlike captureUser/captureOrganization, the actual
+// per-request capture decision is made at runtime by the companion Lua
+// filter (see envoy-otel-access-log.yaml), not by whether a log attribute is
+// present -- request_prompt/request_completion are always present, like
+// request_id. So these tests check that TenantLogsConfig compiles into the
+// expected Lua POLICY table (tenantreconcile.CompileCapturePolicy /
+// RenderCapturePolicyLua); the actual runtime capture decision for a given
+// request needs a real Envoy instance and belongs in test/e2e, not here.
+func TestTenantEnsureUsageLogsEnvoyFilter_CapturePolicy(t *testing.T) {
+	applyAndGet := func(t *testing.T, tenant *maasv1alpha1.MaasTenantConfig) *unstructured.Unstructured {
+		t.Helper()
+		g := NewWithT(t)
+		s := tenantTestScheme(t)
+		cfg := usageLogsConfig(true)
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(cfg, tenant).Build()
+		r := newUsageLogsReconciler(t, s, cl, func(r *TenantReconciler) {
+			r.UsageLogsManifestPath = testUsageLogsManifestPath(t)
+		})
+
+		_, err := r.ensureUsageLogsEnvoyFilter(context.Background(), ctrl.Log, tenant, defaultUsageLogsPlatformContext(), cfg)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		ef := &unstructured.Unstructured{}
+		ef.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
+		g.Expect(cl.Get(context.Background(), client.ObjectKey{
+			Name: tenantreconcile.UsageLogsEnvoyFilterName(""), Namespace: usageLogsTestGatewayNS,
+		}, ef)).To(Succeed())
+		return ef
+	}
+
+	t.Run("request_prompt and request_completion attributes are always present, regardless of config", func(t *testing.T) {
+		tenant := usageLogsTenantConfig(usageLogsTestDefaultTenant, tenantreconcile.DefaultAITenantName, usageLogsTestAITenantNS)
+		ef := applyAndGet(t, tenant)
+
+		g := NewWithT(t)
+		promptAttr, err := usageLogsAttribute(ef, "request_prompt")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(promptAttr).To(Equal("%DYNAMIC_METADATA(envoy.filters.http.json_to_metadata:request_prompt)%"))
+		completionAttr, err := usageLogsAttribute(ef, "request_completion")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(completionAttr).To(Equal("%DYNAMIC_METADATA(envoy.filters.http.json_to_metadata:request_completion)%"))
+	})
+
+	t.Run("no logs config compiles to the off-by-default policy", func(t *testing.T) {
+		tenant := usageLogsTenantConfig(usageLogsTestDefaultTenant, tenantreconcile.DefaultAITenantName, usageLogsTestAITenantNS)
+		ef := applyAndGet(t, tenant)
+
+		g := NewWithT(t)
+		src, found := usageLogsLuaInlineSource(ef)
+		g.Expect(found).To(BeTrue())
+		g.Expect(src).To(ContainSubstring(tenantreconcile.RenderCapturePolicyLua(tenantreconcile.CompileCapturePolicy(nil))))
+	})
+
+	t.Run("logs.captureUser alone does not affect the compiled capture policy", func(t *testing.T) {
+		tenant := usageLogsTenantConfig(usageLogsTestDefaultTenant, tenantreconcile.DefaultAITenantName, usageLogsTestAITenantNS)
+		tenant.Spec.Telemetry = &maasv1alpha1.TenantTelemetryConfig{
+			Enabled: ptr.To(true),
+			Logs:    &maasv1alpha1.TenantLogsConfig{CaptureUser: ptr.To(true)},
+		}
+		ef := applyAndGet(t, tenant)
+
+		g := NewWithT(t)
+		src, found := usageLogsLuaInlineSource(ef)
+		g.Expect(found).To(BeTrue())
+		g.Expect(src).To(ContainSubstring("local POLICY = {prompt=false,completion=false,sample_rate=100}"))
+	})
+
+	t.Run("tenant-wide capturePrompt/captureCompletion/sampleRate compile into the policy", func(t *testing.T) {
+		tenant := usageLogsTenantConfig(usageLogsTestDefaultTenant, tenantreconcile.DefaultAITenantName, usageLogsTestAITenantNS)
+		tenant.Spec.Telemetry = &maasv1alpha1.TenantTelemetryConfig{
+			Enabled: ptr.To(true),
+			Logs: &maasv1alpha1.TenantLogsConfig{
+				CapturePrompt:     ptr.To(true),
+				CaptureCompletion: ptr.To(true),
+				SampleRate:        ptr.To(int32(10)),
+			},
+		}
+		ef := applyAndGet(t, tenant)
+
+		g := NewWithT(t)
+		src, found := usageLogsLuaInlineSource(ef)
+		g.Expect(found).To(BeTrue())
+		g.Expect(src).To(ContainSubstring("local POLICY = {prompt=true,completion=true,sample_rate=10}"))
+	})
 }

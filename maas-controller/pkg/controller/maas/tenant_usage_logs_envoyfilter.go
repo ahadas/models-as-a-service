@@ -167,6 +167,19 @@ func (r *TenantReconciler) applyUsageLogsEnvoyFilter(
 		}
 	}
 
+	var logs *maasv1alpha1.TenantLogsConfig
+	if tenant.Spec.Telemetry != nil {
+		logs = tenant.Spec.Telemetry.Logs
+	}
+	decision := tenantreconcile.CompileCapturePolicy(logs)
+	if decision.CapturePrompt || decision.CaptureCompletion {
+		log.Info("WARNING: Prompt/completion usage log capture configured - captured content will be exported; ensure GDPR/privacy compliance",
+			"field", "logs.capturePrompt/captureCompletion")
+	}
+	if err := tenantreconcile.PatchUsageLogsCapturePolicy(ef, decision); err != nil {
+		return false, fmt.Errorf("patch capture policy into EnvoyFilter: %w", err)
+	}
+
 	captureOrganization := true
 	if tenant.Spec.Telemetry != nil &&
 		tenant.Spec.Telemetry.Logs != nil &&
